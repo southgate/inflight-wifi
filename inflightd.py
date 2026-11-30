@@ -116,6 +116,22 @@ def http_get_json_headers(url: str, headers: dict, timeout: float = 5.0) -> tupl
     return None, (time.monotonic() - start) * 1000
 
 
+def http_probe(url: str, timeout: float = 5.0) -> tuple[int, Optional[float]]:
+    """Latency probe: (status, elapsed_ms). elapsed_ms is None when no HTTP
+    response came back (timeout, refused, DNS failure), so a failed probe is
+    recorded as a failure rather than as a fast or slow latency sample. An
+    HTTP error status (a captive portal's 302/403, a 404) is still a measured
+    response. Past logs had timeouts stored as 10,000+ ms and refused
+    connects stored as 1-5 ms, which skewed every chart and threshold."""
+    code, _, elapsed = http_get(url, timeout)
+    return code, (elapsed if code > 0 else None)
+
+
+def fmt_ms(ms: Optional[float], unit: str = "ms") -> str:
+    """Render a measurement, or '---' for a failed probe."""
+    return "---" if ms is None else f"{ms:.0f}{unit}"
+
+
 def resolves_loopback_or_linklocal(host: str) -> bool:
     """True if host resolves to a loopback or link-local address — the SSRF
     targets a fetch must refuse (localhost services; 169.254.169.254 cloud
@@ -383,12 +399,15 @@ def ping_host(host: str, count: int = 3, timeout: int = 2) -> dict:
     return result
 
 
-def measure_dns(domain: str) -> float:
+def measure_dns(domain: str) -> Optional[float]:
+    """Resolve time in ms, or None when resolution failed. A failed lookup
+    used to come back as its elapsed time (up to 17 s in past logs) and get
+    reported as 'Slow DNS'."""
     start = time.monotonic()
     try:
         socket.getaddrinfo(domain, 80, socket.AF_INET)
-    except socket.gaierror:
-        pass
+    except OSError:
+        return None
     return (time.monotonic() - start) * 1000
 
 
@@ -403,7 +422,8 @@ def measure_throughput(url: str = "https://www.google.com") -> dict:
             return {"bytes": size, "elapsed_s": round(elapsed, 3),
                     "kbps": round((size * 8) / (elapsed * 1000), 1) if elapsed > 0 else 0, "ok": True}
     except Exception as e:
-        return {"bytes": 0, "elapsed_s": 0, "kbps": 0, "ok": False, "error": str(e)}
+        # kbps is None, not 0: a failed download is not a 0 kbps reading.
+        return {"bytes": 0, "elapsed_s": 0, "kbps": None, "ok": False, "error": str(e)}
 
 
 # ---------------------------------------------------------------------------
@@ -564,14 +584,22 @@ class Snapshot:
     # Network measurements
     gateway_ping: dict = field(default_factory=dict)
     gateway_https_reachable: bool = False
-    icmp_blocked: bool = False  # heuristic: ICMP fails but HTTPS works
+    icmp_blocked: bool = False  # heuristic: ICMP fails but a TCP path works
+    # Some probe got an HTTP response this cycle (any status). Distinguishes
+    # "ICMP is filtered" from "nothing answers at all".
+    tcp_path_ok: bool = False
+    # Nothing answered at any layer: ICMP to gateway and 8.8.8.8 both lost and
+    # no TCP probe got a response. Interface down / not associated / just woke.
+    no_network: bool = False
     external_ping: dict = field(default_factory=dict)
-    dns_resolve_ms: float = 0.0
-    dns_external_ms: float = 0.0
-    api_latency_ms: float = 0.0
-    portal_latency_ms: float = 0.0
-    proxy_latency_ms: float = 0.0
-    external_latency_ms: float = 0.0
+    # Latency probes: None means the probe failed (timeout, refused, no
+    # route). Never a number, so failures stay out of averages and sparklines.
+    dns_resolve_ms: Optional[float] = None
+    dns_external_ms: Optional[float] = None
+    api_latency_ms: Optional[float] = None
+    portal_latency_ms: Optional[float] = None
+    proxy_latency_ms: Optional[float] = None
+    external_latency_ms: Optional[float] = None
     # True only on a clean 204 from the open-internet probe — proof of genuine
     # unrestricted access. A walled-garden / captive device returns a portal
     # redirect or 200 instead, so this distinguishes real internet from "got
@@ -2035,6 +2063,24 @@ def run_probe(sys_info: SystemInfo):
 def detect_issues(snap: Snapshot, sys_info: SystemInfo) -> list[dict]:
     issues = []
     gw = snap.gateway_ping
+    tp = snap.throughput
+    # "The internet works" is the ground truth the gateway checks are read
+    # against: a clean 204 from the open-internet probe, or a completed
+    # throughput download. Past logs had two full hours of critical "Gateway
+    # unreachable" while throughput ran at 1.5 Mbps with 0% external loss.
+    internet_ok = snap.external_internet_ok or bool(tp.get("ok"))
+
+    # Nothing answered at any layer: Wi-Fi not associated, interface down, or
+    # the laptop just woke. Say that once instead of a gateway fault, a DNS
+    # fault and a satellite fault that all describe the same thing.
+    if snap.no_network:
+        issues.append({"severity": "critical", "component": "network",
+                       "message": "No network connectivity",
+                       "detail": "Nothing answered at any layer (gateway ICMP/HTTPS, onboard API, "
+                                 "proxy, internet). Wi-Fi not associated, interface down, or just "
+                                 "woke from sleep."})
+        return issues
+
     # Gateway-reachability checks only make sense when the DHCP gateway is
     # supposed to answer. On systems whose gateway runs no web server (the
     # portal and internet live on other onboard hosts, e.g. BoardConnect) the
@@ -2043,18 +2089,28 @@ def detect_issues(snap: Snapshot, sys_info: SystemInfo) -> list[dict]:
     # / throughput checks below. Default keeps the original behavior unchanged.
     prov = _provider_for(sys_info.provider)
     gateway_serves_web = prov is None or prov.gateway_serves_web
-    if gateway_serves_web:
-        # Don't flag the gateway as unreachable based on ICMP alone — many
-        # onboard APs block ICMP but pass TCP fine. Trust the HTTPS check.
-        if gw and gw.get("loss_pct", 100) > LOSS_BAD and not snap.gateway_https_reachable:
+    if gateway_serves_web and gw:
+        loss = gw.get("loss_pct", 100)
+        https_up = snap.gateway_https_reachable
+        if loss > LOSS_BAD and not https_up and not internet_ok:
+            # Only critical when the internet is down too; a silent gateway
+            # with traffic flowing is not an outage.
             issues.append({"severity": "critical", "component": "gateway",
-                           "message": f"Gateway unreachable (ICMP {gw['loss_pct']:.0f}% loss, HTTPS down)",
-                           "detail": "Onboard AP not responding on either ICMP or HTTPS. Hardware issue or system restart."})
-        elif gw and gw.get("loss_pct", 0) > LOSS_WARN and not snap.icmp_blocked:
+                           "message": f"Gateway unreachable (ICMP {loss:.0f}% loss, HTTPS down)",
+                           "detail": "Onboard AP not responding on either ICMP or HTTPS, and the "
+                                     "internet is not reachable. Hardware issue or system restart."})
+        elif loss >= 99 and not https_up:
+            issues.append({"severity": "info", "component": "gateway",
+                           "message": "Gateway silent (ICMP and HTTPS), internet working",
+                           "detail": "The onboard router answers neither pings nor HTTPS, but "
+                                     "external traffic flows. Normal on some systems; not a fault."})
+        elif LOSS_WARN < loss < 99 and not snap.icmp_blocked:
+            # Partial loss only. 100% loss with HTTPS up is the gateway
+            # filtering ICMP, which the gateway row already says.
             issues.append({"severity": "warning", "component": "gateway",
-                           "message": f"High gateway packet loss ({gw['loss_pct']:.0f}%)",
+                           "message": f"High gateway packet loss ({loss:.0f}%)",
                            "detail": "Local WiFi congestion or interference."})
-        if gw and gw.get("avg_ms", 0) > LATENCY_WARN:
+        if gw.get("received", 0) > 0 and gw.get("avg_ms", 0) > LATENCY_WARN:
             issues.append({"severity": "warning", "component": "gateway",
                            "message": f"High gateway latency ({gw['avg_ms']:.0f}ms)",
                            "detail": "Onboard router overloaded."})
@@ -2064,16 +2120,24 @@ def detect_issues(snap: Snapshot, sys_info: SystemInfo) -> list[dict]:
                        "message": "ICMP blocked by onboard network",
                        "detail": "Gateway/external 'packet loss' figures reflect blocked pings, "
                                  "not actual reachability. TCP/HTTPS paths are working."})
-    if snap.dns_resolve_ms > DNS_WARN:
+    if snap.dns_resolve_ms is None:
+        issues.append({"severity": "warning", "component": "dns",
+                       "message": "DNS resolution failed",
+                       "detail": "google.com did not resolve. Onboard DNS down or unreachable."})
+    elif snap.dns_resolve_ms > DNS_WARN:
         issues.append({"severity": "warning", "component": "dns",
                        "message": f"Slow DNS ({snap.dns_resolve_ms:.0f}ms)",
                        "detail": "Onboard DNS server may be overloaded."})
-    if snap.external_latency_ms > LATENCY_BAD:
+    if snap.external_latency_ms is None:
+        issues.append({"severity": "warning", "component": "satellite",
+                       "message": "External HTTPS probe failed",
+                       "detail": "No response from the open internet within the timeout. "
+                                 "Satellite outage or handoff, or a walled garden blocking it."})
+    elif snap.external_latency_ms > LATENCY_BAD:
         issues.append({"severity": "warning", "component": "satellite",
                        "message": f"High external latency ({snap.external_latency_ms:.0f}ms)",
                        "detail": "Satellite uplink slow. Possible handoff or congestion."})
-    tp = snap.throughput
-    if tp.get("ok") and tp.get("kbps", 0) < 100:
+    if tp.get("ok") and (tp.get("kbps") or 0) < 100:
         issues.append({"severity": "warning", "component": "throughput",
                        "message": f"Very low throughput ({tp['kbps']:.0f} kbps)",
                        "detail": "Satellite link congested or in handoff."})
@@ -2191,29 +2255,36 @@ class DataCollector:
             snap.dns_resolve_ms = measure_dns("google.com")
             snap.dns_external_ms = measure_dns("cloudflare.com")
 
-            _, _, snap.api_latency_ms = http_get(
-                f"{api}/network/v1/ping?t={int(time.time())}", timeout=5)
+            api_code = 0
+            if api:
+                api_code, snap.api_latency_ms = http_probe(
+                    f"{api}/network/v1/ping?t={int(time.time())}", timeout=5)
 
             if self.sys_info.portal_url:
-                _, _, snap.portal_latency_ms = http_get(self.sys_info.portal_url, timeout=5)
+                _, snap.portal_latency_ms = http_probe(self.sys_info.portal_url, timeout=5)
 
-            _, _, snap.proxy_latency_ms = http_get("http://captive.apple.com", timeout=10)
-            ext_code, _, snap.external_latency_ms = http_get("https://www.google.com/generate_204", timeout=10)
+            proxy_code, snap.proxy_latency_ms = http_probe("http://captive.apple.com", timeout=10)
+            ext_code, snap.external_latency_ms = http_probe("https://www.google.com/generate_204", timeout=10)
             snap.external_internet_ok = (ext_code == 204)
 
             snap.throughput = measure_throughput("https://www.google.com")
 
             snap.external_ping = ping_host("8.8.8.8", count=3, timeout=2)
 
-            # Heuristic: ICMP is blocked if both gateway and 8.8.8.8 ICMP fail
-            # but at least one HTTPS path works.
+            # A TCP path works if any probe got an HTTP response, whatever the
+            # status (a captive portal's 302/403 still proves TCP gets through).
+            # This used to test "latency > 0", which was always true because
+            # http_get returned elapsed time on failure too, so ICMP-blocked
+            # got reported alongside "Gateway unreachable" after every wake.
             gw_icmp_lost = snap.gateway_ping.get("loss_pct", 100) >= 99
             ext_icmp_lost = snap.external_ping.get("loss_pct", 100) >= 99
-            https_works = (snap.gateway_https_reachable
-                           or snap.api_latency_ms > 0
-                           or snap.external_latency_ms > 0
-                           or (snap.throughput.get("ok") and snap.throughput.get("kbps", 0) > 0))
-            snap.icmp_blocked = (gw_icmp_lost and ext_icmp_lost and https_works)
+            snap.tcp_path_ok = (snap.gateway_https_reachable
+                                or api_code > 0 or proxy_code > 0 or ext_code > 0
+                                or bool(snap.throughput.get("ok")))
+            # ICMP is blocked if both pings fail but TCP works. Nothing at all
+            # answering is a different state: no network.
+            snap.icmp_blocked = (gw_icmp_lost and ext_icmp_lost and snap.tcp_path_ok)
+            snap.no_network = (gw_icmp_lost and ext_icmp_lost and not snap.tcp_path_ok)
 
         except Exception as e:
             self.last_error = str(e)
@@ -2239,25 +2310,24 @@ class DataCollector:
             self._last_conn_time = ts
         self._last_conn_state = current
 
-    def trend_values(self, attr: str, count: int = 60) -> list[float]:
-        """Get last N values of a numeric attribute from history."""
+    def trend_values(self, attr: str, count: int = 60) -> list[Optional[float]]:
+        """Last N values of a numeric attribute from history. None marks a
+        failed probe and is kept as None so charts show a gap, not a zero."""
         items = list(self.history)[-count:]
-        vals = []
+        vals: list[Optional[float]] = []
         for snap in items:
-            v = getattr(snap, attr, None)
-            if v is not None:
-                vals.append(float(v))
-            elif attr in ("gateway_avg_ms",):
+            if attr == "gateway_avg_ms":
                 gw = snap.gateway_ping
-                vals.append(gw.get("avg_ms", 0) if gw else 0)
+                vals.append(gw.get("avg_ms", 0) if gw and gw.get("received", 0) > 0 else None)
             elif attr == "throughput_kbps":
                 tp = snap.throughput
-                vals.append(tp.get("kbps", 0) if tp else 0)
+                vals.append(tp.get("kbps") if tp and tp.get("ok") else None)
             elif attr == "loss_pct":
                 gw = snap.gateway_ping
                 vals.append(gw.get("loss_pct", 0) if gw else 0)
             else:
-                vals.append(0)
+                v = getattr(snap, attr, None)
+                vals.append(float(v) if v is not None else None)
         return vals
 
     def save_history(self, path: str):
@@ -2271,12 +2341,20 @@ class DataCollector:
                 "device": asdict(snap.device) if snap.device else None,
                 "gateway_ping": snap.gateway_ping,
                 "external_ping": snap.external_ping,
+                "gateway_https_reachable": snap.gateway_https_reachable,
+                "icmp_blocked": snap.icmp_blocked,
+                "tcp_path_ok": snap.tcp_path_ok,
+                "no_network": snap.no_network,
                 "dns_resolve_ms": snap.dns_resolve_ms,
+                "dns_external_ms": snap.dns_external_ms,
                 "api_latency_ms": snap.api_latency_ms,
+                "portal_latency_ms": snap.portal_latency_ms,
                 "external_latency_ms": snap.external_latency_ms,
+                "external_internet_ok": snap.external_internet_ok,
                 "proxy_latency_ms": snap.proxy_latency_ms,
                 "throughput": snap.throughput,
                 "client_count": snap.client_count,
+                "collect_duration_s": round(snap.collect_duration_s, 2),
                 "issues": snap.issues,
             }
             data.append(entry)
@@ -2466,7 +2544,9 @@ def render_map(map_h: int, map_w: int,
     return grid
 
 
-def sparkline(vals: list[float], width: int = 0) -> str:
+def sparkline(vals: list[Optional[float]], width: int = 0) -> str:
+    """None entries (failed probes) render as a gap, so a timeout never shows
+    up as the best sample in a latency chart."""
     if not vals:
         return ""
     w = width or len(vals)
@@ -2475,11 +2555,12 @@ def sparkline(vals: list[float], width: int = 0) -> str:
         step = len(vals) / w
         vals = [vals[int(i * step)] for i in range(w)]
     blocks = " ▁▂▃▄▅▆▇█"
-    if not vals or all(v == 0 for v in vals):
+    known = [v for v in vals if v is not None]
+    if not known or all(v == 0 for v in known):
         return "─" * len(vals)
-    mn, mx = min(vals), max(vals)
+    mn, mx = min(known), max(known)
     rng = mx - mn if mx > mn else 1
-    return "".join(blocks[min(8, int((v - mn) / rng * 8))] for v in vals)
+    return "".join("·" if v is None else blocks[min(8, int((v - mn) / rng * 8))] for v in vals)
 
 
 def bar_chart(pct: int, width: int = 30) -> str:
@@ -2532,8 +2613,8 @@ class TUI:
             attr |= curses.A_BOLD
         return attr
 
-    def _latency_attr(self, ms: float) -> int:
-        if ms <= 0:
+    def _latency_attr(self, ms: Optional[float]) -> int:
+        if ms is None or ms <= 0:
             return curses.A_DIM
         if ms < LATENCY_GOOD:
             return self._color(2)
@@ -2760,6 +2841,9 @@ class TUI:
         y = self._draw_section(y, "NETWORK")
         dev_label = f"{snap.client_count}" + (" (visible via ARP)" if snap.client_count else " (none in ARP)")
         y = self._draw_kv(y, "Devices", dev_label)
+        if snap.no_network:
+            y = self._draw_kv(y, "Network", "NO CONNECTIVITY (nothing answers: Wi-Fi down or asleep?)",
+                              self._color(4, bold=True))
 
         # Gateway: prefer HTTPS reachability over ICMP, since ICMP is often blocked
         gw_ms = snap.gateway_ping.get("avg_ms", 0) if snap.gateway_ping else 0
@@ -2786,32 +2870,34 @@ class TUI:
             gw_str = "unreachable"
             gw_attr = self._color(4, bold=True)
         y = self._draw_kv(y, "Gateway", gw_str, gw_attr)
-        y = self._draw_kv(y, self.collector.sys_info.api_label, f"{snap.api_latency_ms:.0f}ms", self._latency_attr(snap.api_latency_ms))
-        y = self._draw_kv(y, "Squid Proxy", f"{snap.proxy_latency_ms:.0f}ms", self._latency_attr(snap.proxy_latency_ms))
-        y = self._draw_kv(y, "External (Google)", f"{snap.external_latency_ms:.0f}ms",
+        y = self._draw_kv(y, self.collector.sys_info.api_label, fmt_ms(snap.api_latency_ms), self._latency_attr(snap.api_latency_ms))
+        y = self._draw_kv(y, "Squid Proxy", fmt_ms(snap.proxy_latency_ms), self._latency_attr(snap.proxy_latency_ms))
+        y = self._draw_kv(y, "External (Google)", fmt_ms(snap.external_latency_ms),
                           self._latency_attr(snap.external_latency_ms))
-        y = self._draw_kv(y, "DNS", f"{snap.dns_resolve_ms:.0f}ms", self._latency_attr(snap.dns_resolve_ms))
+        y = self._draw_kv(y, "DNS", fmt_ms(snap.dns_resolve_ms), self._latency_attr(snap.dns_resolve_ms))
         tp = snap.throughput
         if tp.get("ok"):
             y = self._draw_kv(y, "Throughput", f"{tp['kbps']:.0f} kbps",
                               self._color(2) if tp['kbps'] > 500 else
                               self._color(3) if tp['kbps'] > 100 else self._color(4))
+        elif tp:
+            y = self._draw_kv(y, "Throughput", "failed", self._color(4))
 
         # Mini sparklines if we have history
         if len(self.collector.history) > 2:
             y += 1
             ext_vals = self.collector.trend_values("external_latency_ms", 30)
-            tp_vals = [s.throughput.get("kbps", 0) for s in list(self.collector.history)[-30:]]
+            tp_vals = self.collector.trend_values("throughput_kbps", 30)
             spark_w = min(30, w - 30)
             self._addstr(y, 2, "Ext latency", curses.A_DIM)
             self._addstr(y, 22, sparkline(ext_vals, spark_w), self._color(3))
             if ext_vals:
-                self._addstr(y, 23 + spark_w, f" {ext_vals[-1]:.0f}ms", curses.A_DIM)
+                self._addstr(y, 23 + spark_w, f" {fmt_ms(ext_vals[-1])}", curses.A_DIM)
             y += 1
             self._addstr(y, 2, "Throughput", curses.A_DIM)
             self._addstr(y, 22, sparkline(tp_vals, spark_w), self._color(2))
             if tp_vals:
-                self._addstr(y, 23 + spark_w, f" {tp_vals[-1]:.0f}kbps", curses.A_DIM)
+                self._addstr(y, 23 + spark_w, f" {fmt_ms(tp_vals[-1], 'kbps')}", curses.A_DIM)
             y += 1
 
         # Issues summary
@@ -2850,7 +2936,10 @@ class TUI:
         y = self._draw_kv(y, "Visible Devices", dev_label)
         y = self._draw_kv(y, "Active Interface", get_active_interface(), curses.A_DIM)
         y = self._draw_kv(y, "Collection Time", f"{snap.collect_duration_s:.1f}s", curses.A_DIM)
-        if snap.icmp_blocked:
+        if snap.no_network:
+            y = self._draw_kv(y, "Network", "NO CONNECTIVITY (nothing answers: Wi-Fi down or asleep?)",
+                              self._color(4, bold=True))
+        elif snap.icmp_blocked:
             y = self._draw_kv(y, "ICMP Status",
                               "BLOCKED — loss numbers below reflect blocked pings, not real reachability",
                               self._color(3))
@@ -2866,7 +2955,7 @@ class TUI:
         def row(label, avg_ms, loss_pct=None, min_ms=None, max_ms=None, suffix=""):
             nonlocal y
             self._addstr(y, 2, f"{label:<22}")
-            self._addstr(y, 24, f"{avg_ms:.0f}ms" if avg_ms > 0 else "---",
+            self._addstr(y, 24, f"{avg_ms:.0f}ms" if avg_ms is not None and avg_ms > 0 else "---",
                          self._latency_attr(avg_ms))
             if loss_pct is not None:
                 self._addstr(y, 24 + col_w, f"{loss_pct:.1f}%", self._loss_attr(loss_pct))
@@ -2887,7 +2976,7 @@ class TUI:
             row("Gateway (ICMP)", gw.get("avg_ms", 0), gw.get("loss_pct", 0),
                 gw.get("min_ms", 0), gw.get("max_ms", 0), suffix=gw_suffix)
         row(f"{self.collector.sys_info.api_label} (HTTPS)", snap.api_latency_ms)
-        if snap.portal_latency_ms > 0:
+        if self.collector.sys_info.portal_url:
             row("Portal (HTTPS)", snap.portal_latency_ms)
         row("Squid Proxy (HTTP)", snap.proxy_latency_ms)
         row("External (HTTPS)", snap.external_latency_ms)
@@ -2898,9 +2987,9 @@ class TUI:
 
         y += 1
         y = self._draw_section(y, "DNS RESOLUTION")
-        y = self._draw_kv(y, "google.com", f"{snap.dns_resolve_ms:.0f}ms",
+        y = self._draw_kv(y, "google.com", fmt_ms(snap.dns_resolve_ms),
                           self._latency_attr(snap.dns_resolve_ms))
-        y = self._draw_kv(y, "cloudflare.com", f"{snap.dns_external_ms:.0f}ms",
+        y = self._draw_kv(y, "cloudflare.com", fmt_ms(snap.dns_external_ms),
                           self._latency_attr(snap.dns_external_ms))
 
         y += 1
@@ -3084,27 +3173,33 @@ class TUI:
         y = self._draw_section(y, f"TRENDS ({n} readings)")
         y += 1
 
-        def trend_row(label: str, vals: list[float], unit: str, color_pair: int):
+        def trend_row(label: str, vals: list[Optional[float]], unit: str, color_pair: int):
             nonlocal y
             if not vals:
                 return
-            cur = vals[-1]
-            avg = sum(vals) / len(vals)
-            mn = min(vals)
-            mx = max(vals)
+            # Stats over successful readings only; failed probes are counted
+            # separately rather than dragging the average toward 0 or 10 s.
+            known = [v for v in vals if v is not None]
+            failed = len(vals) - len(known)
             self._addstr(y, 2, f"{label:<18}", curses.A_BOLD)
             self._addstr(y, 20, sparkline(vals, spark_w), self._color(color_pair))
-            self._addstr(y, 21 + spark_w, f" {cur:.0f}{unit}", curses.A_BOLD)
+            self._addstr(y, 21 + spark_w, f" {fmt_ms(vals[-1], unit)}", curses.A_BOLD)
             y += 1
-            self._addstr(y, 20, f"avg:{avg:.0f}  min:{mn:.0f}  max:{mx:.0f}{unit}", curses.A_DIM)
+            if known:
+                stats = f"avg:{sum(known) / len(known):.0f}  min:{min(known):.0f}  max:{max(known):.0f}{unit}"
+            else:
+                stats = "no successful readings"
+            if failed:
+                stats += f"  failed:{failed}"
+            self._addstr(y, 20, stats, curses.A_DIM)
             y += 2
 
         ext_vals = self.collector.trend_values("external_latency_ms")
         api_vals = self.collector.trend_values("api_latency_ms")
         proxy_vals = self.collector.trend_values("proxy_latency_ms")
         dns_vals = self.collector.trend_values("dns_resolve_ms")
-        gw_vals = [s.gateway_ping.get("avg_ms", 0) if s.gateway_ping else 0 for s in hist]
-        tp_vals = [s.throughput.get("kbps", 0) if s.throughput else 0 for s in hist]
+        gw_vals = self.collector.trend_values("gateway_avg_ms")
+        tp_vals = self.collector.trend_values("throughput_kbps")
         gw_loss = [s.gateway_ping.get("loss_pct", 0) if s.gateway_ping else 0 for s in hist]
         ext_loss = [s.external_ping.get("loss_pct", 0) if s.external_ping else 0 for s in hist]
         client_vals = [float(s.client_count) for s in hist]
@@ -3425,11 +3520,13 @@ def run_report(json_mode: bool = False):
     dev_extra = " (visible via ARP)" if snap.client_count else " (none in ARP)"
     print(f"  {DIM}{'Devices':<22}{RESET} {snap.client_count}{DIM}{dev_extra}{RESET}")
     print(f"  {DIM}{'Active Interface':<22}{RESET} {DIM}{get_active_interface()}{RESET}")
-    if snap.icmp_blocked:
+    if snap.no_network:
+        print(f"  {DIM}{'Network':<22}{RESET} {RED}{BOLD}NO CONNECTIVITY{RESET} {DIM}nothing answers at any layer (Wi-Fi down or asleep?){RESET}")
+    elif snap.icmp_blocked:
         print(f"  {DIM}{'ICMP Status':<22}{RESET} {YELLOW}BLOCKED — loss numbers below are ping-only, not real reachability{RESET}")
 
     def _fmt_lat(ms):
-        if ms <= 0: return f"{DIM}---{RESET}"
+        if ms is None or ms <= 0: return f"{DIM}---{RESET}"
         c = GREEN if ms < 100 else YELLOW if ms < 500 else RED
         return f"{c}{ms:.0f}ms{RESET}"
 
@@ -3449,6 +3546,8 @@ def run_report(json_mode: bool = False):
     tp = snap.throughput
     if tp.get("ok"):
         print(f"  {DIM}{'Throughput':<22}{RESET} {tp['kbps']:.1f} kbps")
+    elif tp:
+        print(f"  {DIM}{'Throughput':<22}{RESET} {RED}failed{RESET} {DIM}{tp.get('error', '')[:60]}{RESET}")
 
     # Issues
     if snap.issues:
